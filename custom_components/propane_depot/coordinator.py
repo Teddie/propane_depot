@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import timedelta
-from typing import Any
 
 import aiohttp
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
@@ -56,12 +56,18 @@ class PropaneDepotCoordinator(DataUpdateCoordinator[dict[str, TankData]]):
         email = self.config_entry.data[CONF_EMAIL]
         password = self.config_entry.data[CONF_PASSWORD]
 
+        # Use a dedicated cookie jar per request since auth is cookie-based,
+        # but leverage HA's shared connector for SSL context and connection pooling.
+        ha_session = async_get_clientsession(self.hass)
         jar = aiohttp.CookieJar()
         timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
 
         try:
             async with aiohttp.ClientSession(
-                cookie_jar=jar, timeout=timeout
+                cookie_jar=jar,
+                timeout=timeout,
+                connector=ha_session.connector,
+                connector_owner=False,
             ) as session:
                 client = PropaneDepotClient(session, email, password)
                 tanks = await client.get_tanks()

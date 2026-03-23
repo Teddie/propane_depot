@@ -3,6 +3,8 @@
   "name": "Propane Depot",
   "codeowners": ["@teddiewardi"],
   "config_flow": true,
+  "documentation": "https://github.com/teddiewardi/propane-depot",
+  "issue_tracker": "https://github.com/teddiewardi/propane-depot/issues",
   "integration_type": "hub",
   "iot_class": "cloud_polling",
   "requirements": ["beautifulsoup4>=4.12.0"],

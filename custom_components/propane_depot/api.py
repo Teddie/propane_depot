@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -10,6 +11,8 @@ import aiohttp
 from bs4 import BeautifulSoup, Tag
 
 from .const import LOGIN_URL, TANKS_URL
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class PropaneDepotAuthError(Exception):
@@ -68,7 +71,7 @@ class PropaneDepotClient:
 
         # The site redirects to /tanks on success or back to /login on failure.
         # Check if we ended up on a page that isn't the login page.
-        if "/login" in str(resp.url):
+        if resp.url.path == "/login":
             raise PropaneDepotAuthError("Invalid credentials")
 
         return True
@@ -104,6 +107,9 @@ class PropaneDepotClient:
             if match:
                 tank_ids.add(match.group(1))
 
+        if not tank_ids:
+            _LOGGER.debug("No tank gauge inputs found on tanks page")
+
         for tank_id in sorted(tank_ids):
             tank = self._parse_single_tank(soup, tank_id)
             tanks.append(tank)
@@ -124,7 +130,13 @@ class PropaneDepotClient:
         tank.capacity_gallons = self._get_input_float(soup, f"tank_gauge_max{tank_id}")
         tank.fill_percentage = self._get_input_float(soup, f"tank_gauge_percent{tank_id}")
 
+        if tank.current_gallons is None:
+            _LOGGER.debug("Could not parse current gallons for tank %s", tank_id)
+        if tank.capacity_gallons is None:
+            _LOGGER.debug("Could not parse capacity for tank %s", tank_id)
+
         if section is None:
+            _LOGGER.debug("Could not find containing section for tank %s", tank_id)
             return tank
 
         # Tank description

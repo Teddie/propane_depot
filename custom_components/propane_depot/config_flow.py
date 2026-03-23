@@ -13,7 +13,8 @@ from homeassistant.config_entries import (
     ConfigFlowResult,
     OptionsFlow,
 )
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
     NumberSelector,
     NumberSelectorConfig,
@@ -33,11 +34,19 @@ from .const import (
 )
 
 
-async def _validate_credentials(email: str, password: str) -> None:
+async def _validate_credentials(
+    hass: HomeAssistant, email: str, password: str
+) -> None:
     """Validate credentials by attempting login. Raises on failure."""
-    timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
+    ha_session = async_get_clientsession(hass)
     jar = aiohttp.CookieJar()
-    async with aiohttp.ClientSession(cookie_jar=jar, timeout=timeout) as session:
+    timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
+    async with aiohttp.ClientSession(
+        cookie_jar=jar,
+        timeout=timeout,
+        connector=ha_session.connector,
+        connector_owner=False,
+    ) as session:
         client = PropaneDepotClient(session, email, password)
         await client.authenticate()
 
@@ -58,7 +67,7 @@ class PropaneDepotConfigFlow(ConfigFlow, domain=DOMAIN):
             password = user_input[CONF_PASSWORD]
 
             try:
-                await _validate_credentials(email, password)
+                await _validate_credentials(self.hass, email, password)
             except PropaneDepotAuthError:
                 errors["base"] = "invalid_auth"
             except PropaneDepotConnectionError:
@@ -102,7 +111,7 @@ class PropaneDepotConfigFlow(ConfigFlow, domain=DOMAIN):
             password = user_input[CONF_PASSWORD]
 
             try:
-                await _validate_credentials(email, password)
+                await _validate_credentials(self.hass, email, password)
             except PropaneDepotAuthError:
                 errors["base"] = "invalid_auth"
             except PropaneDepotConnectionError:
@@ -137,7 +146,7 @@ class PropaneDepotConfigFlow(ConfigFlow, domain=DOMAIN):
             password = user_input[CONF_PASSWORD]
 
             try:
-                await _validate_credentials(email, password)
+                await _validate_credentials(self.hass, email, password)
             except PropaneDepotAuthError:
                 errors["base"] = "invalid_auth"
             except PropaneDepotConnectionError:

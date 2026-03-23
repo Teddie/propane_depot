@@ -5,15 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
-from typing import Any
-
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory, PERCENTAGE, UnitOfVolume
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -21,6 +18,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import StateType
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from . import PropaneDepotConfigEntry
 from .api import TankData
 from .const import DOMAIN
 from .coordinator import PropaneDepotCoordinator
@@ -87,11 +85,11 @@ SENSOR_DESCRIPTIONS: tuple[PropaneDepotSensorEntityDescription, ...] = (
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    config_entry: ConfigEntry,
+    config_entry: PropaneDepotConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Propane Depot sensors from a config entry."""
-    coordinator: PropaneDepotCoordinator = hass.data[DOMAIN][config_entry.entry_id]
+    coordinator = config_entry.runtime_data
 
     entities: list[PropaneDepotSensor] = []
     for tank_id, tank_data in coordinator.data.items():
