@@ -14,6 +14,10 @@ build/
 .vscode/
 .idea/
 
+# Environment
+.env
+.env.*
+
 # OS
 .DS_Store
 Thumbs.db
