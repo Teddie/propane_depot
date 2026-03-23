@@ -1,0 +1,75 @@
+{
+  "entity": {
+    "sensor": {
+      "fill_level": {
+        "name": "Fill level"
+      },
+      "tank_capacity": {
+        "name": "Tank capacity"
+      },
+      "fill_percentage": {
+        "name": "Fill percentage"
+      },
+      "price_per_gallon": {
+        "name": "Price per gallon"
+      },
+      "last_delivery_date": {
+        "name": "Last delivery date"
+      },
+      "last_delivery_amount": {
+        "name": "Last delivery amount"
+      }
+    }
+  },
+  "config": {
+    "step": {
+      "user": {
+        "title": "Propane Depot Account",
+        "description": "Enter your myaccount.propanedepot.com credentials.",
+        "data": {
+          "email": "Email",
+          "password": "Password"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate Propane Depot",
+        "description": "Your credentials have expired. Please enter your new password.",
+        "data": {
+          "password": "Password"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Propane Depot",
+        "description": "Update your Propane Depot account credentials.",
+        "data": {
+          "email": "Email",
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Invalid email or password.",
+      "cannot_connect": "Unable to connect to Propane Depot.",
+      "unknown": "An unexpected error occurred."
+    },
+    "abort": {
+      "already_configured": "This account is already configured.",
+      "reauth_successful": "Re-authentication successful.",
+      "reconfigure_successful": "Reconfiguration successful."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Propane Depot Options",
+        "description": "Configure how frequently tank data is refreshed from Propane Depot.",
+        "data": {
+          "scan_interval": "Polling interval"
+        },
+        "data_description": {
+          "scan_interval": "How often to fetch updated tank levels, pricing, and delivery data from your Propane Depot account. Propane data changes infrequently, so 12 hours is a good default."
+        }
+      }
+    }
+  }
+}

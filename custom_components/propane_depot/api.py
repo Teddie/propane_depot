@@ -1,0 +1,223 @@
+"""API client for Propane Depot website scraping."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import date, datetime
+
+import aiohttp
+from bs4 import BeautifulSoup, Tag
+
+from .const import LOGIN_URL, TANKS_URL
+
+
+class PropaneDepotAuthError(Exception):
+    """Raised when login credentials are rejected."""
+
+
+class PropaneDepotConnectionError(Exception):
+    """Raised on network/timeout errors."""
+
+
+@dataclass
+class TankData:
+    """Data for a single propane tank."""
+
+    tank_id: str
+    name: str | None = None
+    current_gallons: float | None = None
+    capacity_gallons: float | None = None
+    fill_percentage: float | None = None
+    price_per_gallon: float | None = None
+    last_delivery_date: date | None = None
+    last_delivery_gallons: float | None = None
+
+
+class PropaneDepotClient:
+    """HTTP client that scrapes propane tank data from propanedepot.com."""
+
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        email: str,
+        password: str,
+    ) -> None:
+        self._session = session
+        self._email = email
+        self._password = password
+
+    async def authenticate(self) -> bool:
+        """Login to Propane Depot. Returns True on success."""
+        payload = {
+            "email_check": self._email,
+            "password_check": self._password,
+            "cmdLogin": "Login",
+        }
+        try:
+            resp = await self._session.post(LOGIN_URL, data=payload)
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise PropaneDepotConnectionError(
+                f"Failed to connect: {err}"
+            ) from err
+
+        if resp.status != 200:
+            raise PropaneDepotAuthError(
+                f"Login failed with status {resp.status}"
+            )
+
+        # The site redirects to /tanks on success or back to /login on failure.
+        # Check if we ended up on a page that isn't the login page.
+        if "/login" in str(resp.url):
+            raise PropaneDepotAuthError("Invalid credentials")
+
+        return True
+
+    async def get_tanks(self) -> list[TankData]:
+        """Authenticate and fetch all tank data."""
+        await self.authenticate()
+
+        try:
+            resp = await self._session.get(TANKS_URL)
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise PropaneDepotConnectionError(
+                f"Failed to fetch tanks page: {err}"
+            ) from err
+
+        if resp.status != 200:
+            raise PropaneDepotConnectionError(
+                f"Tanks page returned status {resp.status}"
+            )
+
+        html = await resp.text()
+        return self._parse_tanks(html)
+
+    def _parse_tanks(self, html: str) -> list[TankData]:
+        """Parse all tanks from the /tanks page HTML."""
+        soup = BeautifulSoup(html, "html.parser")
+        tanks: list[TankData] = []
+
+        # Discover tank IDs from hidden gauge inputs
+        tank_ids = set()
+        for inp in soup.find_all("input", {"name": re.compile(r"^tank_gauge_current(\d+)$")}):
+            match = re.search(r"(\d+)$", inp.get("name", ""))
+            if match:
+                tank_ids.add(match.group(1))
+
+        for tank_id in sorted(tank_ids):
+            tank = self._parse_single_tank(soup, tank_id)
+            tanks.append(tank)
+
+        return tanks
+
+    def _parse_single_tank(self, soup: BeautifulSoup, tank_id: str) -> TankData:
+        """Parse data for a single tank from the page."""
+        tank = TankData(tank_id=tank_id)
+
+        # Find the collapse section containing this tank's data.
+        # The gauge inputs are inside a collapse div, scope all lookups to it.
+        current_input = soup.find("input", {"name": f"tank_gauge_current{tank_id}"})
+        section = self._find_tank_section(current_input)
+
+        # Gauge data from hidden inputs
+        tank.current_gallons = self._get_input_float(soup, f"tank_gauge_current{tank_id}")
+        tank.capacity_gallons = self._get_input_float(soup, f"tank_gauge_max{tank_id}")
+        tank.fill_percentage = self._get_input_float(soup, f"tank_gauge_percent{tank_id}")
+
+        if section is None:
+            return tank
+
+        # Tank description
+        tank.name = self._get_dd_text(section, "Tank Description")
+
+        # Today's price
+        price_text = self._get_dd_text(section, "Today's Price")
+        if price_text:
+            tank.price_per_gallon = self._parse_price(price_text)
+
+        # Last delivery date and amount
+        # These are nested: <dt>Last Delivery</dt> contains child <dt>Date</dt> and <dt>Amount</dt>
+        delivery_dt = self._find_dt(section, "Last Delivery")
+        if delivery_dt:
+            delivery_dd = delivery_dt.find_next_sibling("dd")
+            if delivery_dd:
+                date_text = self._get_dd_text(delivery_dd, "Date")
+                if date_text:
+                    tank.last_delivery_date = self._parse_date(date_text)
+
+                amount_text = self._get_dd_text(delivery_dd, "Amount")
+                if amount_text:
+                    tank.last_delivery_gallons = self._parse_gallons(amount_text)
+
+        return tank
+
+    @staticmethod
+    def _find_tank_section(input_el: Tag | None) -> Tag | None:
+        """Walk up from a hidden input to find the containing collapse div."""
+        if input_el is None:
+            return None
+        parent = input_el
+        while parent:
+            if isinstance(parent, Tag) and "collapse" in parent.get("class", []):
+                return parent
+            parent = parent.parent
+        return None
+
+    @staticmethod
+    def _get_input_float(soup: BeautifulSoup, name: str) -> float | None:
+        """Get a float value from a hidden input by name."""
+        el = soup.find("input", {"name": name})
+        if el and el.get("value"):
+            try:
+                return float(el["value"])
+            except (ValueError, TypeError):
+                pass
+        return None
+
+    @staticmethod
+    def _find_dt(container: Tag, label: str) -> Tag | None:
+        """Find a <dt> element by its text content within a container."""
+        for dt in container.find_all("dt"):
+            if dt.get_text(strip=True).lower() == label.lower():
+                return dt
+        return None
+
+    @staticmethod
+    def _get_dd_text(container: Tag, dt_label: str) -> str | None:
+        """Find a <dt> by label and return the text of its next <dd> sibling."""
+        for dt in container.find_all("dt"):
+            if dt.get_text(strip=True).lower() == dt_label.lower():
+                dd = dt.find_next("dd")
+                if dd:
+                    text = dd.get_text(strip=True)
+                    if text:
+                        return text
+        return None
+
+    @staticmethod
+    def _parse_price(text: str) -> float | None:
+        """Parse a price string like '$3.040' to a float."""
+        cleaned = text.replace("$", "").replace(",", "").strip()
+        try:
+            return float(cleaned)
+        except (ValueError, TypeError):
+            return None
+
+    @staticmethod
+    def _parse_date(text: str) -> date | None:
+        """Parse a date string like '03/20/2026'."""
+        try:
+            return datetime.strptime(text.strip(), "%m/%d/%Y").date()
+        except (ValueError, TypeError):
+            return None
+
+    @staticmethod
+    def _parse_gallons(text: str) -> float | None:
+        """Parse a gallons string like '736.30 gallons'."""
+        match = re.match(r"([\d,.]+)", text.strip())
+        if match:
+            try:
+                return float(match.group(1).replace(",", ""))
+            except (ValueError, TypeError):
+                pass
+        return None
