@@ -18,3 +18,16 @@ Copy the `custom_components/propane_depot` directory to your Home Assistant `con
 ## Configuration
 
 Configure via the Home Assistant UI (Settings > Integrations > Add Integration > Propane Depot). You will need your Propane Depot account credentials.
+
+### Options
+
+After setup, go to Settings > Integrations > Propane Depot > Configure to adjust:
+
+- **Polling interval** — How often tank data is refreshed (1–24 hours, default 12). Propane data changes infrequently, so 12 hours is a good default.
+- **Debug mode** — When enabled, detailed tank data (levels, pricing, delivery info) is logged after each poll. To see the output, add the following to your `configuration.yaml`:
+
+```yaml
+logger:
+  logs:
+    custom_components.propane_depot: debug
+```

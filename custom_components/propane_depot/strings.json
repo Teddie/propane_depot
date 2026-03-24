@@ -64,10 +64,12 @@
         "title": "Propane Depot Options",
         "description": "Configure how frequently tank data is refreshed from Propane Depot.",
         "data": {
-          "scan_interval": "Polling interval"
+          "scan_interval": "Polling interval",
+          "debug_mode": "Debug mode"
         },
         "data_description": {
-          "scan_interval": "How often to fetch updated tank levels, pricing, and delivery data from your Propane Depot account. Propane data changes infrequently, so 12 hours is a good default."
+          "scan_interval": "How often to fetch updated tank levels, pricing, and delivery data from your Propane Depot account. Propane data changes infrequently, so 12 hours is a good default.",
+          "debug_mode": "When enabled, detailed tank data is logged after each poll. You must also set the Home Assistant logger level to debug for custom_components.propane_depot to see the output."
         }
       }
     }

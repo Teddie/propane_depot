@@ -21,9 +21,11 @@ from .api import (
     TankData,
 )
 from .const import (
+    CONF_DEBUG_MODE,
     CONF_EMAIL,
     CONF_PASSWORD,
     CONF_SCAN_INTERVAL,
+    DEFAULT_DEBUG_MODE,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     REQUEST_TIMEOUT,
@@ -80,4 +82,24 @@ class PropaneDepotCoordinator(DataUpdateCoordinator[dict[str, TankData]]):
         ) as err:
             raise UpdateFailed(f"Error fetching data: {err}") from err
 
-        return {tank.tank_id: tank for tank in tanks}
+        result = {tank.tank_id: tank for tank in tanks}
+
+        if self.config_entry.options.get(CONF_DEBUG_MODE, DEFAULT_DEBUG_MODE):
+            _LOGGER.debug(
+                "Propane Depot poll complete: %d tank(s) found", len(result)
+            )
+            for tank_id, tank in result.items():
+                _LOGGER.debug(
+                    "Tank %s (%s): %.1f/%.1f gal (%.0f%%), $%.3f/gal, "
+                    "last delivery: %s (%.1f gal)",
+                    tank_id,
+                    tank.name or "unnamed",
+                    tank.current_gallons or 0,
+                    tank.capacity_gallons or 0,
+                    tank.fill_percentage or 0,
+                    tank.price_per_gallon or 0,
+                    tank.last_delivery_date or "N/A",
+                    tank.last_delivery_gallons or 0,
+                )
+
+        return result

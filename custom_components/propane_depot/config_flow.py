@@ -16,6 +16,7 @@ from homeassistant.config_entries import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
+    BooleanSelector,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -23,9 +24,11 @@ from homeassistant.helpers.selector import (
 
 from .api import PropaneDepotAuthError, PropaneDepotClient, PropaneDepotConnectionError
 from .const import (
+    CONF_DEBUG_MODE,
     CONF_EMAIL,
     CONF_PASSWORD,
     CONF_SCAN_INTERVAL,
+    DEFAULT_DEBUG_MODE,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     MAX_SCAN_INTERVAL_HOURS,
@@ -196,6 +199,9 @@ class PropaneDepotOptionsFlow(OptionsFlow):
             CONF_SCAN_INTERVAL,
             int(DEFAULT_SCAN_INTERVAL.total_seconds() / 3600),
         )
+        current_debug = self.config_entry.options.get(
+            CONF_DEBUG_MODE, DEFAULT_DEBUG_MODE
+        )
 
         return self.async_show_form(
             step_id="init",
@@ -213,6 +219,10 @@ class PropaneDepotOptionsFlow(OptionsFlow):
                             mode=NumberSelectorMode.BOX,
                         )
                     ),
+                    vol.Required(
+                        CONF_DEBUG_MODE,
+                        default=current_debug,
+                    ): BooleanSelector(),
                 }
             ),
         )
