@@ -16,11 +16,11 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class PropaneDepotAuthError(Exception):
-    """Raised when login credentials are rejected."""
+    """Raised when authentication is rejected or the session expires."""
 
 
 class PropaneDepotConnectionError(Exception):
-    """Raised on network/timeout errors."""
+    """Raised on network errors or unexpected website responses."""
 
 
 @dataclass
@@ -58,21 +58,28 @@ class PropaneDepotClient:
             "cmdLogin": "Login",
         }
         try:
-            resp = await self._session.post(LOGIN_URL, data=payload)
+            # The token and its session cookie must come from the same session
+            # used to submit the login form.
+            async with self._session.get(LOGIN_URL) as resp:
+                if resp.status != 200:
+                    raise PropaneDepotConnectionError(
+                        f"Login page returned status {resp.status}"
+                    )
+                soup = BeautifulSoup(await resp.text(), "html.parser")
+                token = soup.find("input", {"name": "csrf_token"})
+                if token is None or not token.get("value"):
+                    raise PropaneDepotConnectionError(
+                        "Login page is missing the CSRF token"
+                    )
+                payload["csrf_token"] = token["value"]
+
+            async with self._session.post(LOGIN_URL, data=payload) as resp:
+                self._check_status(resp, "Login")
+                self._check_authenticated(resp, await resp.text())
         except (aiohttp.ClientError, TimeoutError) as err:
             raise PropaneDepotConnectionError(
                 f"Failed to connect: {err}"
             ) from err
-
-        if resp.status != 200:
-            raise PropaneDepotAuthError(
-                f"Login failed with status {resp.status}"
-            )
-
-        # The site redirects to /tanks on success or back to /login on failure.
-        # Check if we ended up on a page that isn't the login page.
-        if resp.url.path == "/login":
-            raise PropaneDepotAuthError("Invalid credentials")
 
         return True
 
@@ -81,19 +88,41 @@ class PropaneDepotClient:
         await self.authenticate()
 
         try:
-            resp = await self._session.get(TANKS_URL)
+            async with self._session.get(TANKS_URL) as resp:
+                self._check_status(resp, "Tanks page")
+                html = await resp.text()
+                self._check_authenticated(resp, html)
         except (aiohttp.ClientError, TimeoutError) as err:
             raise PropaneDepotConnectionError(
                 f"Failed to fetch tanks page: {err}"
             ) from err
 
+        tanks = self._parse_tanks(html)
+        if not tanks:
+            raise PropaneDepotConnectionError(
+                "No tank gauge inputs found; the website layout or account data "
+                "may have changed"
+            )
+        return tanks
+
+    @staticmethod
+    def _check_status(resp: aiohttp.ClientResponse, page: str) -> None:
+        """Distinguish authentication failures from temporary website errors."""
+        if resp.status in (401, 403):
+            raise PropaneDepotAuthError(f"{page} rejected authentication")
         if resp.status != 200:
             raise PropaneDepotConnectionError(
-                f"Tanks page returned status {resp.status}"
+                f"{page} returned status {resp.status}"
             )
 
-        html = await resp.text()
-        return self._parse_tanks(html)
+    @staticmethod
+    def _check_authenticated(resp: aiohttp.ClientResponse, html: str) -> None:
+        """Reject login/logout redirects and login forms served with HTTP 200."""
+        if resp.url.path.rstrip("/") in ("/login", "/logout"):
+            raise PropaneDepotAuthError("Login rejected or session expired")
+        soup = BeautifulSoup(html, "html.parser")
+        if soup.find("input", {"name": "password_check"}) is not None:
+            raise PropaneDepotAuthError("Login rejected or session expired")
 
     def _parse_tanks(self, html: str) -> list[TankData]:
         """Parse all tanks from the /tanks page HTML."""
