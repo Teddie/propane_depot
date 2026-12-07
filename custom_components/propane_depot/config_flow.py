@@ -11,7 +11,7 @@ from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
-    OptionsFlow,
+    OptionsFlowWithReload,
 )
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -22,6 +22,7 @@ from homeassistant.helpers.selector import (
     NumberSelectorMode,
 )
 
+from . import account_id, find_account_entry
 from .api import PropaneDepotAuthError, PropaneDepotClient, PropaneDepotConnectionError
 from .const import (
     CONF_DEBUG_MODE,
@@ -66,7 +67,7 @@ class PropaneDepotConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            email = user_input[CONF_EMAIL]
+            email = user_input[CONF_EMAIL].strip()
             password = user_input[CONF_PASSWORD]
 
             try:
@@ -78,8 +79,11 @@ class PropaneDepotConfigFlow(ConfigFlow, domain=DOMAIN):
             except Exception:  # noqa: BLE001
                 errors["base"] = "unknown"
             else:
-                await self.async_set_unique_id(email.lower())
+                unique_id = account_id(email)
+                await self.async_set_unique_id(unique_id)
                 self._abort_if_unique_id_configured()
+                if find_account_entry(self.hass, unique_id):
+                    return self.async_abort(reason="already_configured")
                 return self.async_create_entry(
                     title=email,
                     data={CONF_EMAIL: email, CONF_PASSWORD: password},
@@ -106,48 +110,25 @@ class PropaneDepotConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Handle reauth confirmation with new password."""
-        errors: dict[str, str] = {}
-        reauth_entry = self._get_reauth_entry()
-
-        if user_input is not None:
-            email = reauth_entry.data[CONF_EMAIL]
-            password = user_input[CONF_PASSWORD]
-
-            try:
-                await _validate_credentials(self.hass, email, password)
-            except PropaneDepotAuthError:
-                errors["base"] = "invalid_auth"
-            except PropaneDepotConnectionError:
-                errors["base"] = "cannot_connect"
-            except Exception:  # noqa: BLE001
-                errors["base"] = "unknown"
-            else:
-                return self.async_update_reload_and_abort(
-                    reauth_entry,
-                    data_updates={CONF_PASSWORD: password},
-                )
-
-        return self.async_show_form(
-            step_id="reauth_confirm",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_PASSWORD): str,
-                }
-            ),
-            errors=errors,
+        return await self._async_password_step(
+            "reauth_confirm", self._get_reauth_entry(), user_input
         )
 
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Handle reconfiguration."""
+        """Update the password for the configured account."""
+        return await self._async_password_step(
+            "reconfigure", self._get_reconfigure_entry(), user_input
+        )
+
+    async def _async_password_step(
+        self, step_id: str, entry: ConfigEntry, user_input: dict[str, Any] | None
+    ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
-        reconfigure_entry = self._get_reconfigure_entry()
-
+        email = entry.data[CONF_EMAIL]
         if user_input is not None:
-            email = user_input[CONF_EMAIL]
             password = user_input[CONF_PASSWORD]
-
             try:
                 await _validate_credentials(self.hass, email, password)
             except PropaneDepotAuthError:
@@ -158,21 +139,15 @@ class PropaneDepotConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "unknown"
             else:
                 return self.async_update_reload_and_abort(
-                    reconfigure_entry,
-                    data_updates={CONF_EMAIL: email, CONF_PASSWORD: password},
+                    entry,
+                    data_updates={CONF_PASSWORD: password},
+                    reload_even_if_entry_is_unchanged=step_id == "reauth_confirm",
                 )
 
         return self.async_show_form(
-            step_id="reconfigure",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        CONF_EMAIL,
-                        default=reconfigure_entry.data.get(CONF_EMAIL, ""),
-                    ): str,
-                    vol.Required(CONF_PASSWORD): str,
-                }
-            ),
+            step_id=step_id,
+            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): str}),
+            description_placeholders={"email": email},
             errors=errors,
         )
 
@@ -185,16 +160,13 @@ class PropaneDepotConfigFlow(ConfigFlow, domain=DOMAIN):
         return PropaneDepotOptionsFlow()
 
 
-class PropaneDepotOptionsFlow(OptionsFlow):
+class PropaneDepotOptionsFlow(OptionsFlowWithReload):
     """Handle options for Propane Depot."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Manage integration options."""
-        if user_input is not None:
-            return self.async_create_entry(data=user_input)
-
         current_hours = self.config_entry.options.get(
             CONF_SCAN_INTERVAL,
             int(DEFAULT_SCAN_INTERVAL.total_seconds() / 3600),
@@ -202,6 +174,15 @@ class PropaneDepotOptionsFlow(OptionsFlow):
         current_debug = self.config_entry.options.get(
             CONF_DEBUG_MODE, DEFAULT_DEBUG_MODE
         )
+
+        if user_input is not None:
+            if user_input == {
+                CONF_SCAN_INTERVAL: current_hours,
+                CONF_DEBUG_MODE: current_debug,
+            }:
+                # Keep implicit defaults so saving them does not trigger a reload.
+                return self.async_create_entry(data=dict(self.config_entry.options))
+            return self.async_create_entry(data=user_input)
 
         return self.async_show_form(
             step_id="init",

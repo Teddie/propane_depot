@@ -12,7 +12,7 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import EntityCategory, PERCENTAGE, UnitOfVolume
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import StateType
@@ -91,19 +91,27 @@ async def async_setup_entry(
     """Set up Propane Depot sensors from a config entry."""
     coordinator = config_entry.runtime_data
 
-    entities: list[PropaneDepotSensor] = []
-    for tank_id, tank_data in coordinator.data.items():
-        for description in SENSOR_DESCRIPTIONS:
-            entities.append(
-                PropaneDepotSensor(
-                    coordinator=coordinator,
-                    tank_id=tank_id,
-                    tank_name=tank_data.name,
-                    description=description,
-                )
-            )
+    seen: set[str] = set()
 
-    async_add_entities(entities)
+    @callback
+    def discover_tanks() -> None:
+        """Add sensors once per tank, including tanks first seen on later polls."""
+        if not coordinator.last_update_success:
+            return
+        entities = []
+        for tank_id, tank in coordinator.data.items():
+            if tank_id in seen:
+                continue
+            seen.add(tank_id)
+            entities.extend(
+                PropaneDepotSensor(coordinator, tank_id, tank.name, description)
+                for description in SENSOR_DESCRIPTIONS
+            )
+        if entities:
+            async_add_entities(entities)
+
+    discover_tanks()
+    config_entry.async_on_unload(coordinator.async_add_listener(discover_tanks))
 
 
 class PropaneDepotSensor(

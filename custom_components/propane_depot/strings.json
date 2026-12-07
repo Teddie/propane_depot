@@ -33,16 +33,15 @@
       },
       "reauth_confirm": {
         "title": "Re-authenticate Propane Depot",
-        "description": "Your credentials have expired. Please enter your new password.",
+        "description": "Enter the current Propane Depot password for {email}.",
         "data": {
           "password": "Password"
         }
       },
       "reconfigure": {
         "title": "Reconfigure Propane Depot",
-        "description": "Update your Propane Depot account credentials.",
+        "description": "Update the password for {email}. To use a different email, add another Propane Depot entry.",
         "data": {
-          "email": "Email",
           "password": "Password"
         }
       }
@@ -72,6 +71,11 @@
           "debug_mode": "When enabled, detailed tank data is logged after each poll. You must also set the Home Assistant logger level to debug for custom_components.propane_depot to see the output."
         }
       }
+    }
+  },
+  "exceptions": {
+    "account_conflict": {
+      "message": "Another Propane Depot entry ({title}) already claims {email}. Review both entries in Settings > Devices & services. Keep the entry whose sensor history you want to use. If you remove the conflicting entry, reload this one to resume polling."
     }
   }
 }

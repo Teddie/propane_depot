@@ -88,18 +88,7 @@ class PropaneDepotCoordinator(DataUpdateCoordinator[dict[str, TankData]]):
             _LOGGER.debug(
                 "Propane Depot poll complete: %d tank(s) found", len(result)
             )
-            for tank_id, tank in result.items():
-                _LOGGER.debug(
-                    "Tank %s (%s): %.1f/%.1f gal (%.0f%%), $%.3f/gal, "
-                    "last delivery: %s (%.1f gal)",
-                    tank_id,
-                    tank.name or "unnamed",
-                    tank.current_gallons or 0,
-                    tank.capacity_gallons or 0,
-                    tank.fill_percentage or 0,
-                    tank.price_per_gallon or 0,
-                    tank.last_delivery_date or "N/A",
-                    tank.last_delivery_gallons or 0,
-                )
+            for tank in result.values():
+                _LOGGER.debug("Parsed tank data: %s", tank)
 
         return result
