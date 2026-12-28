@@ -4,9 +4,15 @@ from datetime import timedelta
 
 DOMAIN = "propane_depot"
 
-LOGIN_URL = "https://myaccount.propanedepot.com/login"
-TANKS_URL = "https://myaccount.propanedepot.com/tanks"
+BASE_URL = "https://myaccount.propanedepot.com"
+# App-wide identifiers shipped in the Android app's app_config.json.
+APP_VERSION = "3.0.11"
+BUILD_NUMBER = "10100340"
+APP_TOKEN = "GLvcgOIpVE"
+BUILD_TOKEN = "Z9KxZjpbQiaQYhL5"
+SESSION_COOKIE = "store_session_credit_cookie"
 
+CONF_AUTH = "auth"
 CONF_EMAIL = "email"
 CONF_PASSWORD = "password"
 CONF_SCAN_INTERVAL = "scan_interval"

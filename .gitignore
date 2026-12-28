@@ -17,7 +17,11 @@ build/
 # Environment
 .env
 .env.*
+/testlogin.env
 
 # OS
 .DS_Store
 Thumbs.db
+
+# Local documentation
+/Propane-Depot-API.md

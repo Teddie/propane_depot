@@ -1,9 +1,9 @@
 """Exercise config flows, polling and entity identity through Home Assistant."""
 
+from dataclasses import asdict
 from unittest.mock import patch
 
 import pytest
-
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.data_entry_flow import FlowResultType
@@ -11,15 +11,24 @@ from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.propane_depot.api import PropaneDepotConnectionError, TankData
+from custom_components.propane_depot.auth import AuthState
 from custom_components.propane_depot.const import DOMAIN
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("enable_custom_integrations")]
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.usefixtures("enable_custom_integrations"),
+]
 
 EMAIL = "Owner@example.com"
+UID = EMAIL.lower()
 DATA = {"email": EMAIL, "password": "old-password"}
 KEYS = (
-    "fill_level", "tank_capacity", "fill_percentage", "price_per_gallon",
-    "last_delivery_date", "last_delivery_amount",
+    "fill_level",
+    "tank_capacity",
+    "fill_percentage",
+    "price_per_gallon",
+    "last_delivery_date",
+    "last_delivery_amount",
 )
 
 
@@ -34,11 +43,13 @@ def fetch():
 
 @pytest.fixture
 def validate():
-    with patch("custom_components.propane_depot.config_flow._validate_credentials") as mock:
+    with patch(
+        "custom_components.propane_depot.config_flow._validate_credentials"
+    ) as mock:
         yield mock
 
 
-def add_entry(hass, *, uid=EMAIL.lower(), email=EMAIL, **kwargs):
+def add_entry(hass, *, uid=UID, email=EMAIL, **kwargs):
     entry = MockConfigEntry(
         domain=DOMAIN,
         unique_id=uid,
@@ -51,7 +62,9 @@ def add_entry(hass, *, uid=EMAIL.lower(), email=EMAIL, **kwargs):
 
 
 def entities(hass, entry):
-    registry_entries = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+    registry_entries = er.async_entries_for_config_entry(
+        er.async_get(hass), entry.entry_id
+    )
     return {item.unique_id: item.entity_id for item in registry_entries}
 
 
@@ -67,6 +80,7 @@ async def test_duplicate_login_including_unreconciled_entry(hass, validate, uid)
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": "user"}, data={**DATA, "email": f" {EMAIL.upper()} "}
     )
+    validate.assert_not_awaited()
     assert result["reason"] == "already_configured"
     assert hass.config_entries.async_entries(DOMAIN) == [existing]
 
@@ -75,7 +89,9 @@ async def test_different_account_has_separate_sensor_identity(hass, validate):
     first = add_entry(hass)
     await setup(hass, first)
     result = await hass.config_entries.flow.async_init(
-        DOMAIN, context={"source": "user"}, data={**DATA, "email": " Other@example.com "}
+        DOMAIN,
+        context={"source": "user"},
+        data={**DATA, "email": " Other@example.com "},
     )
     assert result["type"] == FlowResultType.CREATE_ENTRY
     second = result["result"]
@@ -89,7 +105,17 @@ async def test_different_account_has_separate_sensor_identity(hass, validate):
 @pytest.mark.parametrize("step", ["reconfigure", "reauth"])
 async def test_password_only_reloads_once(hass, validate, step):
     entry = add_entry(hass)
+    old = AuthState(
+        private_key="stored-key", key_id="12", device_id="34", session_id="old"
+    )
+    hass.config_entries.async_update_entry(entry, data={**DATA, "auth": asdict(old)})
     await setup(hass, entry)
+
+    async def sign_in(hass, email, password, auth):
+        assert auth == old
+        auth.session_id = "renewed"
+
+    validate.side_effect = sign_in
     if step == "reconfigure":
         form = await entry.start_reconfigure_flow(hass)
     else:
@@ -104,9 +130,10 @@ async def test_password_only_reloads_once(hass, validate, step):
         )
         await hass.async_block_till_done()
         reload_entry.assert_awaited_once_with(entry.entry_id)
-    validate.assert_awaited_once_with(hass, EMAIL, "new-password")
+    old.session_id = "renewed"
+    validate.assert_awaited_once_with(hass, EMAIL, "new-password", old)
     assert result["reason"] == f"{step}_successful"
-    assert entry.data == {**DATA, "password": "new-password"}
+    assert entry.data == {**DATA, "password": "new-password", "auth": asdict(old)}
 
 
 @pytest.mark.parametrize(
@@ -143,7 +170,11 @@ async def test_upgrade_reuses_registered_sensor_ids(hass):
     for key in KEYS:
         uid = f"{entry.entry_id}_123_{key}"
         before[uid] = registry.async_get_or_create(
-            "sensor", DOMAIN, uid, config_entry=entry, suggested_object_id=f"existing_{key}"
+            "sensor",
+            DOMAIN,
+            uid,
+            config_entry=entry,
+            suggested_object_id=f"existing_{key}",
         ).entity_id
     await setup(hass, entry)
     assert entry.unique_id == EMAIL.lower()
@@ -193,17 +224,23 @@ async def test_discovery_disappearance_and_recovery(hass, fetch):
     assert hass.states.get(price).state == STATE_UNKNOWN
 
     await poll(both[1:])
-    assert all(hass.states.get(eid).state == STATE_UNAVAILABLE for eid in first.values())
+    assert all(
+        hass.states.get(eid).state == STATE_UNAVAILABLE for eid in first.values()
+    )
     assert float(hass.states.get(percentage).state) == 0
 
     fetch.side_effect = PropaneDepotConnectionError("no readable fill level")
     await coordinator.async_refresh()
-    assert all(hass.states.get(eid).state == STATE_UNAVAILABLE for eid in registered.values())
+    assert all(
+        hass.states.get(eid).state == STATE_UNAVAILABLE for eid in registered.values()
+    )
 
     fetch.side_effect = None
     await poll(both)
     assert entities(hass, entry) == registered
-    assert float(hass.states.get(first[f"{entry.entry_id}_123_fill_level"]).state) == 300
+    assert (
+        float(hass.states.get(first[f"{entry.entry_id}_123_fill_level"]).state) == 300
+    )
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     coordinator.async_set_updated_data({"789": TankData("789", current_gallons=1)})

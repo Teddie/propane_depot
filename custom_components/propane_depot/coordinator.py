@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
+from dataclasses import asdict
 from datetime import timedelta
 
 import aiohttp
-
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
@@ -20,7 +19,9 @@ from .api import (
     PropaneDepotConnectionError,
     TankData,
 )
+from .auth import AuthState
 from .const import (
+    CONF_AUTH,
     CONF_DEBUG_MODE,
     CONF_EMAIL,
     CONF_PASSWORD,
@@ -32,6 +33,18 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def create_session(
+    hass: HomeAssistant, *, auto_cleanup: bool = True
+) -> aiohttp.ClientSession:
+    """Keep the app cookie in each entry's AuthState, isolated from other logins."""
+    return async_create_clientsession(
+        hass,
+        auto_cleanup=auto_cleanup,
+        cookie_jar=aiohttp.DummyCookieJar(),
+        timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
+    )
 
 
 class PropaneDepotCoordinator(DataUpdateCoordinator[dict[str, TankData]]):
@@ -53,42 +66,43 @@ class PropaneDepotCoordinator(DataUpdateCoordinator[dict[str, TankData]]):
             update_interval=timedelta(hours=scan_hours),
         )
 
+        self._client = PropaneDepotClient(
+            create_session(hass),
+            config_entry.data[CONF_EMAIL].strip(),
+            config_entry.data[CONF_PASSWORD],
+            AuthState(**config_entry.data.get(CONF_AUTH, {})),
+        )
+
     async def _async_update_data(self) -> dict[str, TankData]:
-        """Fetch data from Propane Depot."""
-        email = self.config_entry.data[CONF_EMAIL]
-        password = self.config_entry.data[CONF_PASSWORD]
-
-        # Use a dedicated cookie jar per request since auth is cookie-based,
-        # but leverage HA's shared connector for SSL context and connection pooling.
-        ha_session = async_get_clientsession(self.hass)
-        jar = aiohttp.CookieJar()
-        timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
-
+        """Fetch data and save changes even if a later request fails."""
         try:
-            async with aiohttp.ClientSession(
-                cookie_jar=jar,
-                timeout=timeout,
-                connector=ha_session.connector,
-                connector_owner=False,
-            ) as session:
-                client = PropaneDepotClient(session, email, password)
-                tanks = await client.get_tanks()
+            tanks = await self._client.get_tanks()
         except PropaneDepotAuthError as err:
             raise ConfigEntryAuthFailed("Login failed") from err
-        except (
-            PropaneDepotConnectionError,
-            aiohttp.ClientError,
-            asyncio.TimeoutError,
-        ) as err:
+        except PropaneDepotConnectionError as err:
             raise UpdateFailed(f"Error fetching data: {err}") from err
+        finally:
+            auth = asdict(self._client.auth)
+            entry = self.config_entry
+            if auth != entry.data.get(CONF_AUTH) and self._client.auth.private_key:
+                self.hass.config_entries.async_update_entry(
+                    entry, data={**entry.data, CONF_AUTH: auth}
+                )
 
         result = {tank.tank_id: tank for tank in tanks}
 
         if self.config_entry.options.get(CONF_DEBUG_MODE, DEFAULT_DEBUG_MODE):
-            _LOGGER.debug(
-                "Propane Depot poll complete: %d tank(s) found", len(result)
-            )
+            _LOGGER.debug("Propane Depot poll complete: %d tank(s) found", len(result))
             for tank in result.values():
-                _LOGGER.debug("Parsed tank data: %s", tank)
+                _LOGGER.debug(
+                    "Tank %s: %s of %s gal (%s%%), price %s, last delivery %s gal on %s",
+                    tank.tank_id,
+                    tank.current_gallons,
+                    tank.capacity_gallons,
+                    tank.fill_percentage,
+                    tank.price_per_gallon,
+                    tank.last_delivery_gallons,
+                    tank.last_delivery_date,
+                )
 
         return result

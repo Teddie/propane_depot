@@ -1,35 +1,35 @@
-"""API client for Propane Depot website scraping."""
+"""Read Propane Depot tanks with the mobile account API."""
 
 from __future__ import annotations
 
-import logging
+import asyncio
+import json
 import math
 import re
-from dataclasses import dataclass, fields
+import time
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from typing import Any
 
 import aiohttp
-from bs4 import BeautifulSoup, Tag
-from yarl import URL
 
-from .const import LOGIN_URL, TANKS_URL
+from .auth import AuthState
+from .const import APP_TOKEN, BASE_URL, BUILD_TOKEN, SESSION_COOKIE
 
-_LOGGER = logging.getLogger(__name__)
 _INTEGER = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
 _NUMBER = rf"([+-]?(?:{_INTEGER}(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
 _GALLONS = re.compile(_NUMBER + r"(?:\s*(?:gal\.?|gallons?))?", re.IGNORECASE)
 _PERCENT = re.compile(_NUMBER + r"\s*%?")
 _PRICE = re.compile(r"(?:\$\s*)?" + _NUMBER)
-_GAUGE_NAME = re.compile(r"^tank_gauge_(?:current|percent|max)(\d+)$")
 
 
 class PropaneDepotAuthError(Exception):
-    """Raised when authentication is rejected or the session expires."""
+    """Raised when the account credentials are rejected."""
 
 
 class PropaneDepotConnectionError(Exception):
-    """Raised on network errors or unexpected website responses."""
+    """Raised on network errors or unexpected API responses."""
 
 
 @dataclass
@@ -46,270 +46,255 @@ class TankData:
     last_delivery_gallons: float | None = None
 
 
+class _SessionExpired(PropaneDepotConnectionError):
+    """A previously authenticated request needs a fresh login."""
+
+
+class _DeviceKeyRejected(PropaneDepotConnectionError):
+    """The server rejected the registered device key during login."""
+
+
 class PropaneDepotClient:
-    """HTTP client that scrapes propane tank data from propanedepot.com."""
+    """HTTP client with a reusable device identity and login session."""
 
     def __init__(
         self,
         session: aiohttp.ClientSession,
         email: str,
         password: str,
+        auth: AuthState,
     ) -> None:
         self._session = session
         self._email = email
         self._password = password
+        self.auth = auth
 
-    async def authenticate(self) -> bool:
-        """Login to Propane Depot. Returns True on success."""
-        await self._login()
-        return True
-
-    async def _login(self) -> BeautifulSoup | None:
-        """Verify the session and return the Tanks page if already fetched."""
-        payload = {
-            "email_check": self._email,
-            "password_check": self._password,
-            "cmdLogin": "Login",
+    async def _post(self, path: str, fields: dict[str, str]) -> dict[str, Any]:
+        """Send one form without forwarding credentials through redirects."""
+        authenticated = path == "/app_connector"
+        form = {
+            **fields,
+            "app_token": APP_TOKEN,
+            "build_token": BUILD_TOKEN,
+            "sessionName": self.auth.session_name if authenticated else "",
+            "sessionId": self.auth.session_id if authenticated else "",
+        }
+        headers = {
+            "Origin": BASE_URL,
+            "Referer": f"{BASE_URL}/app.html",
+            "X-Requested-With": "com.myfuelportal.propane.depot",
         }
         try:
-            # The token and its session cookie must come from the same session
-            # used to submit the login form.
-            async with self._session.get(LOGIN_URL) as resp:
-                if resp.status != 200:
+            async with self._session.post(
+                f"{BASE_URL}{path}?is_app=1",
+                data=form,
+                headers=headers,
+                cookies={SESSION_COOKIE: self.auth.cookie} if authenticated else None,
+                allow_redirects=False,
+            ) as response:
+                if response.status in (401, 403):
+                    if authenticated:
+                        raise _SessionExpired("Account session rejected")
+                    if path == "/login":
+                        raise PropaneDepotAuthError("Login rejected")
+                if response.status != 200:
                     raise PropaneDepotConnectionError(
-                        f"Login page returned status {resp.status}"
+                        f"{path} returned HTTP {response.status}"
                     )
-                soup = BeautifulSoup(await resp.text(), "html.parser")
-                token = soup.find("input", {"name": "csrf_token"})
-                if token is None or not token.get("value"):
-                    raise PropaneDepotConnectionError(
-                        "Login page is missing the CSRF token"
-                    )
-                payload["csrf_token"] = token["value"]
+                data = await response.json()
+                cookie = response.cookies.get(SESSION_COOKIE)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+            raise PropaneDepotConnectionError(f"Unable to read {path}") from err
 
-            async with self._session.post(LOGIN_URL, data=payload) as resp:
-                self._check_status(resp, "Login")
-                soup = BeautifulSoup(await resp.text(), "html.parser")
-                self._check_portal_response(resp, soup)
-                if any(
-                    hop.url.path.rstrip("/") == URL(TANKS_URL).path
-                    for hop in (*resp.history, resp)
-                ):
-                    self._verify_tanks_page(resp, soup)
-                    return soup
-                if self._has_logout_link(resp, soup):
-                    return None
-        except (aiohttp.ClientError, TimeoutError) as err:
-            raise PropaneDepotConnectionError(
-                f"Failed to connect: {err}"
-            ) from err
+        if not isinstance(data, dict):
+            raise PropaneDepotConnectionError(f"Invalid response from {path}")
+        if authenticated and (
+            data.get("logged_in") in (0, "0")
+            or data.get("session_expired") in (1, "1")
+            or data.get("error")
+            in ("session_expired", "invalid_session", "not_logged_in")
+        ):
+            raise _SessionExpired("Account session expired")
 
-        return await self._fetch_tanks_page()
+        if path == "/login":
+            if data.get("ts_expired") in (1, "1"):
+                raise PropaneDepotConnectionError("Login signature timestamp expired")
+            if data.get("bad_sig") in (1, "1") or data.get("error") in (
+                "bad_sig",
+                "invalid_pubkey",
+                "key_revoked",
+            ):
+                raise _DeviceKeyRejected("Device key rejected")
+            if data.get("logged_in") in (0, "0"):
+                raise PropaneDepotAuthError("Login rejected")
+            if not (
+                data.get("logged_in") in (1, "1")
+                and data.get("session_name")
+                and data.get("session_id")
+                and cookie
+                and cookie.value
+            ):
+                raise PropaneDepotConnectionError("Incomplete login response")
+            self.auth.session_name = data["session_name"]
+            self.auth.session_id = data["session_id"]
+        if cookie and (authenticated or path == "/login"):
+            try:
+                lifetime = int(cookie["max-age"] or 1200)
+            except ValueError:
+                raise PropaneDepotConnectionError("Invalid cookie lifetime") from None
+            self.auth.cookie = cookie.value
+            self.auth.expires_at = time.time() + lifetime
+        return data
 
-    async def _fetch_tanks_page(self) -> BeautifulSoup:
-        """Fetch the protected page and verify that the session is signed in."""
-        try:
-            async with self._session.get(TANKS_URL) as resp:
-                self._check_status(resp, "Tanks page")
-                soup = BeautifulSoup(await resp.text(), "html.parser")
-                self._check_portal_response(resp, soup)
-                self._verify_tanks_page(resp, soup)
-                return soup
-        except (aiohttp.ClientError, TimeoutError) as err:
-            raise PropaneDepotConnectionError(
-                f"Failed to fetch tanks page: {err}"
-            ) from err
+    async def _action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        path = "/app_connector_anon" if action == "LOG_DEVICE" else "/app_connector"
+        return await self._post(
+            path, {"json": json.dumps({"action": action, "payload": payload})}
+        )
+
+    async def _register_device(self) -> None:
+        payload = await asyncio.to_thread(self.auth.registration_payload)
+        result = await self._action("LOG_DEVICE", payload)
+        if any(
+            result.get(flag) in (1, "1")
+            for flag in ("bad_sig", "ts_expired", "hashes_didnt_match")
+        ):
+            raise PropaneDepotConnectionError("Device registration rejected")
+        if result.get("key_registered_id"):
+            self.auth.key_id = str(result["key_registered_id"])
+        if not self.auth.key_id or not result.get("device_id"):
+            raise PropaneDepotConnectionError("Incomplete device registration")
+        self.auth.device_id = str(result["device_id"])
+
+    async def _login(self) -> None:
+        form = await asyncio.to_thread(
+            self.auth.login_form, self._email, self._password
+        )
+        await self._post("/login", form)
+
+    async def authenticate(self) -> None:
+        """Force a signed login, replacing a rejected stored key at most once."""
+        self.auth.clear_session()
+        if self.auth.key_id and self.auth.device_id:
+            try:
+                await self._login()
+                return
+            except _DeviceKeyRejected:
+                self.auth.clear_device()
+        await self._register_device()
+        await self._login()
 
     async def get_tanks(self) -> list[TankData]:
-        """Authenticate and fetch all tank data."""
-        soup = await self._login()
-        if soup is None:
-            soup = await self._fetch_tanks_page()
-        tanks = self._parse_tanks(soup)
-        if not tanks:
-            raise PropaneDepotConnectionError(
-                "No tank gauge inputs found; the website layout or account data "
-                "may have changed"
+        """Refresh an expired session once and repeat the read if necessary."""
+        if self.auth.session_valid:
+            try:
+                return await self._fetch_tanks()
+            except _SessionExpired:
+                pass
+        await self.authenticate()
+        try:
+            return await self._fetch_tanks()
+        except _SessionExpired:
+            self.auth.clear_session()
+            raise
+
+    async def _fetch_tanks(self) -> list[TankData]:
+        data = await self._action(
+            "FETCH_USER_INFO_REQUEST",
+            {"savingOnDevice": False, "setPin": False, "membershipToken": False},
+        )
+        info = data.get("membership_info")
+        accounts = info.get("membership_accounts") if isinstance(info, dict) else None
+        if not isinstance(accounts, dict) or not accounts:
+            raise PropaneDepotConnectionError("Missing membership accounts")
+
+        tanks = []
+        for number, account in accounts.items():
+            if not isinstance(account, dict):
+                raise PropaneDepotConnectionError("Invalid membership account")
+            response = await self._action(
+                "GET_ALL_TANKS", {"currentAccountNumber": number, "tankPage": True}
             )
+            details = _by_number(account.get("setUpDisplayField") or [])
+            listing = _by_number(response.get("tanks"))
+            for tank_id, tank in listing.items():
+                parsed = _parse_tank(tank_id, tank, details.get(tank_id, {}))
+                if response.get("skip_price") in (1, "1"):
+                    parsed.price_per_gallon = None
+                tanks.append(parsed)
+
+        if not tanks:
+            raise PropaneDepotConnectionError("No tanks returned by Propane Depot")
         if not any(
             tank.current_gallons is not None or tank.fill_percentage is not None
             for tank in tanks
         ):
-            raise PropaneDepotConnectionError(
-                "The Tanks page loaded, but no tank had a readable fill level "
-                "in gallons or percent"
-            )
+            raise PropaneDepotConnectionError("No tank had a readable fill level")
         return tanks
 
-    @staticmethod
-    def _check_status(resp: aiohttp.ClientResponse, page: str) -> None:
-        """Distinguish authentication failures from temporary website errors."""
-        if resp.status in (401, 403):
-            raise PropaneDepotAuthError(f"{page} rejected authentication")
-        if resp.status != 200:
-            raise PropaneDepotConnectionError(
-                f"{page} returned status {resp.status}"
-            )
 
-    @staticmethod
-    def _check_portal_response(resp: aiohttp.ClientResponse, soup: BeautifulSoup) -> None:
-        """Detect redirects away from the portal and returned login forms."""
-        if resp.url.origin() != URL(TANKS_URL).origin():
-            raise PropaneDepotConnectionError("Unexpected redirect away from the portal")
-        login_form = soup.select_one(
-            'input[name="password_check"], form[action="/login"] input[type="password"], '
-            'form[action="login"] input[type="password"]'
+def _by_number(rows: Any) -> dict[str, dict[str, Any]]:
+    """Index the tank records within one membership account."""
+    if not isinstance(rows, list):
+        raise PropaneDepotConnectionError("Invalid tank list")
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("tank_number") in (None, ""):
+            raise PropaneDepotConnectionError("Missing tank number")
+        result[str(row["tank_number"])] = row
+    return result
+
+
+def _parse_tank(tank_id: str, tank: dict[str, Any], detail: dict[str, Any]) -> TankData:
+    """Combine current readings and prices with the matching delivery details."""
+    name = tank.get("nickname") or tank.get("description")
+    name = name.strip() if isinstance(name, str) else None
+    gallons = percentage = None
+    if tank.get("has_current_level") not in (0, "0"):
+        gallons = _number(tank.get("current_level"), _GALLONS)
+        if gallons is None:
+            gallons = _number(detail.get("quantity_in_tank"), _GALLONS)
+        percentage = _number(detail.get("percent_in_tank"), _PERCENT, maximum=100)
+    capacity = _number(tank.get("tank_capacity"), _GALLONS)
+    if capacity is None:
+        capacity = _number(
+            detail.get("Tank_Capacity") or detail.get("tank_size"), _GALLONS
         )
-        if resp.url.path.rstrip("/") == "/logout" or login_form is not None:
-            raise PropaneDepotAuthError("Login rejected or session expired")
+    price = _number(tank.get("price"), _PRICE)
+    if price is None:
+        price = _number(tank.get("todayprice"), _PRICE)
+    if price is None:
+        price = _number(detail.get("current_delivery_price"), _PRICE)
+    try:
+        delivered = datetime.strptime(
+            detail.get("last_delivery_date"), "%m/%d/%Y"
+        ).date()
+    except (ValueError, TypeError):
+        delivered = None
+    return TankData(
+        tank_id=tank_id,
+        name=name or None,
+        current_gallons=gallons,
+        capacity_gallons=capacity,
+        fill_percentage=percentage,
+        price_per_gallon=price,
+        last_delivery_date=delivered,
+        last_delivery_gallons=_number(detail.get("last_delivery_quantity"), _GALLONS),
+    )
 
-    @staticmethod
-    def _has_logout_link(resp: aiohttp.ClientResponse, soup: BeautifulSoup) -> bool:
-        """Check for the portal's signed-in navigation."""
-        origin = re.escape(str(resp.url.origin()))
-        logout_link = re.compile(rf"^(?:{origin}/|/|\./)?logout/?(?:[?#].*)?$")
-        return soup.find("a", href=logout_link) is not None
 
-    def _verify_tanks_page(
-        self, resp: aiohttp.ClientResponse, soup: BeautifulSoup
-    ) -> None:
-        """Require positive evidence before accepting an ambiguous login."""
-        if not (
-            soup.find("input", attrs={"name": _GAUGE_NAME})
-            or self._has_logout_link(resp, soup)
-        ):
-            raise PropaneDepotConnectionError(
-                "No tank gauge inputs or signed-in navigation on the Tanks page"
-            )
-
-    def _parse_tanks(self, soup: BeautifulSoup) -> list[TankData]:
-        """Parse all tanks from the /tanks page."""
-        tanks: list[TankData] = []
-
-        # Any gauge input can identify the tank and its metadata section.
-        gauge_inputs: dict[str, Tag] = {}
-        for inp in soup.find_all("input", attrs={"name": True}):
-            if match := _GAUGE_NAME.fullmatch(inp["name"]):
-                gauge_inputs.setdefault(match.group(1), inp)
-
-        for tank_id, gauge_input in sorted(gauge_inputs.items()):
-            tank = self._parse_single_tank(soup, tank_id, gauge_input)
-            if _LOGGER.isEnabledFor(logging.DEBUG):
-                missing = [
-                    field.name for field in fields(tank)
-                    if getattr(tank, field.name) is None
-                ]
-                if missing:
-                    _LOGGER.debug(
-                        "Tank %s has no readable value for %s", tank_id, ", ".join(missing)
-                    )
-            tanks.append(tank)
-
-        return tanks
-
-    def _parse_single_tank(
-        self, soup: BeautifulSoup, tank_id: str, gauge_input: Tag
-    ) -> TankData:
-        """Parse data for a single tank from the page."""
-        tank = TankData(tank_id=tank_id)
-
-        # Find the collapse section containing this tank's data.
-        # The gauge inputs are inside a collapse div, scope all lookups to it.
-        section = self._find_tank_section(gauge_input)
-
-        # Gauge data from hidden inputs
-        tank.current_gallons = self._get_input_float(soup, f"tank_gauge_current{tank_id}")
-        tank.capacity_gallons = self._get_input_float(soup, f"tank_gauge_max{tank_id}")
-        tank.fill_percentage = self._get_input_float(
-            soup, f"tank_gauge_percent{tank_id}", _PERCENT, maximum=100
-        )
-
-        if section is None:
-            _LOGGER.debug("Could not find containing section for tank %s", tank_id)
-            return tank
-
-        # Tank description
-        tank.name = self._get_dd_text(section, "Tank Description")
-
-        # Today's price
-        price_text = self._get_dd_text(section, "Today's Price")
-        if price_text:
-            tank.price_per_gallon = self._parse_number(price_text, _PRICE)
-
-        delivery_dd = self._find_dd(section, "Last Delivery")
-        if delivery_dd is not None:
-            date_text = self._get_dd_text(delivery_dd, "Date")
-            if date_text:
-                tank.last_delivery_date = self._parse_date(date_text)
-            amount_text = self._get_dd_text(delivery_dd, "Amount")
-            if amount_text:
-                tank.last_delivery_gallons = self._parse_number(amount_text, _GALLONS)
-
-        return tank
-
-    @staticmethod
-    def _find_tank_section(input_el: Tag | None) -> Tag | None:
-        """Walk up from a hidden input to find the containing collapse div."""
-        if input_el is None:
-            return None
-        parent = input_el
-        while parent:
-            if isinstance(parent, Tag) and "collapse" in parent.get("class", []):
-                return parent
-            parent = parent.parent
+def _number(
+    raw: Any, pattern: re.Pattern[str], *, maximum: int | None = None
+) -> float | None:
+    """Validate grouping and units before converting the full value."""
+    match = pattern.fullmatch(str(raw).strip())
+    if match is None:
         return None
-
-    @classmethod
-    def _get_input_float(
-        cls,
-        soup: BeautifulSoup,
-        name: str,
-        pattern: re.Pattern[str] = _GALLONS,
-        *,
-        maximum: int | None = None,
-    ) -> float | None:
-        """Read a complete gauge value in the expected unit."""
-        el = soup.find("input", {"name": name})
-        if el is None:
-            return None
-        return cls._parse_number(el.get("value", ""), pattern, maximum=maximum)
-
-    @staticmethod
-    def _find_dd(container: Tag, label: str) -> Tag | None:
-        """Return only the value immediately paired with this label."""
-        for dt in container.find_all("dt"):
-            if dt.get_text(strip=True).lower() == label.lower():
-                sibling = dt.find_next_sibling()
-                return sibling if sibling and sibling.name == "dd" else None
+    try:
+        number = Decimal(match[1].replace(",", ""))
+    except InvalidOperation:
         return None
-
-    @classmethod
-    def _get_dd_text(cls, container: Tag, label: str) -> str | None:
-        """Read a labeled definition, keeping boundaries between text nodes."""
-        dd = cls._find_dd(container, label)
-        return (dd.get_text(" ", strip=True) or None) if dd is not None else None
-
-    @staticmethod
-    def _parse_number(
-        text: str, pattern: re.Pattern[str], *, maximum: int | None = None
-    ) -> float | None:
-        """Validate grouping and units before converting the full value."""
-        match = pattern.fullmatch(text.strip())
-        if match is None:
-            return None
-        try:
-            number = Decimal(match[1].replace(",", ""))
-        except InvalidOperation:
-            return None
-        if number < 0 or (maximum is not None and number > maximum):
-            return None
-        value = float(number)
-        return value if math.isfinite(value) else None
-
-    @staticmethod
-    def _parse_date(text: str) -> date | None:
-        """Parse a date string like '03/20/2026'."""
-        try:
-            return datetime.strptime(text.strip(), "%m/%d/%Y").date()
-        except (ValueError, TypeError):
-            return None
+    if number < 0 or (maximum is not None and number > maximum):
+        return None
+    value = float(number)
+    return value if math.isfinite(value) else None

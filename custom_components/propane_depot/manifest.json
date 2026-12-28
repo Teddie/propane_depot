@@ -7,6 +7,6 @@
   "issue_tracker": "https://github.com/teddiewardi/propane-depot/issues",
   "integration_type": "hub",
   "iot_class": "cloud_polling",
-  "requirements": ["beautifulsoup4>=4.12.0"],
+  "requirements": [],
   "version": "1.0.1"
 }

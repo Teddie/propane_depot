@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from typing import Any
 
-import aiohttp
 import voluptuous as vol
-
 from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
@@ -14,7 +13,6 @@ from homeassistant.config_entries import (
     OptionsFlowWithReload,
 )
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
     BooleanSelector,
     NumberSelector,
@@ -24,7 +22,9 @@ from homeassistant.helpers.selector import (
 
 from . import account_id, find_account_entry
 from .api import PropaneDepotAuthError, PropaneDepotClient, PropaneDepotConnectionError
+from .auth import AuthState
 from .const import (
+    CONF_AUTH,
     CONF_DEBUG_MODE,
     CONF_EMAIL,
     CONF_PASSWORD,
@@ -34,31 +34,26 @@ from .const import (
     DOMAIN,
     MAX_SCAN_INTERVAL_HOURS,
     MIN_SCAN_INTERVAL_HOURS,
-    REQUEST_TIMEOUT,
 )
+from .coordinator import create_session
 
 
 async def _validate_credentials(
-    hass: HomeAssistant, email: str, password: str
+    hass: HomeAssistant, email: str, password: str, auth: AuthState
 ) -> None:
-    """Validate credentials by attempting login. Raises on failure."""
-    ha_session = async_get_clientsession(hass)
-    jar = aiohttp.CookieJar()
-    timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
-    async with aiohttp.ClientSession(
-        cookie_jar=jar,
-        timeout=timeout,
-        connector=ha_session.connector,
-        connector_owner=False,
-    ) as session:
-        client = PropaneDepotClient(session, email, password)
-        await client.authenticate()
+    """Sign in with the submitted password, retaining registration on retries."""
+    session = create_session(hass, auto_cleanup=False)
+    try:
+        await PropaneDepotClient(session, email, password, auth).authenticate()
+    finally:
+        session.detach()
 
 
 class PropaneDepotConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Propane Depot."""
 
     VERSION = 1
+    _auth: AuthState | None = None
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -70,8 +65,15 @@ class PropaneDepotConfigFlow(ConfigFlow, domain=DOMAIN):
             email = user_input[CONF_EMAIL].strip()
             password = user_input[CONF_PASSWORD]
 
+            unique_id = account_id(email)
+            await self.async_set_unique_id(unique_id)
+            self._abort_if_unique_id_configured()
+            if find_account_entry(self.hass, unique_id):
+                return self.async_abort(reason="already_configured")
+            if self._auth is None:
+                self._auth = AuthState()
             try:
-                await _validate_credentials(self.hass, email, password)
+                await _validate_credentials(self.hass, email, password, self._auth)
             except PropaneDepotAuthError:
                 errors["base"] = "invalid_auth"
             except PropaneDepotConnectionError:
@@ -79,14 +81,13 @@ class PropaneDepotConfigFlow(ConfigFlow, domain=DOMAIN):
             except Exception:  # noqa: BLE001
                 errors["base"] = "unknown"
             else:
-                unique_id = account_id(email)
-                await self.async_set_unique_id(unique_id)
-                self._abort_if_unique_id_configured()
-                if find_account_entry(self.hass, unique_id):
-                    return self.async_abort(reason="already_configured")
                 return self.async_create_entry(
                     title=email,
-                    data={CONF_EMAIL: email, CONF_PASSWORD: password},
+                    data={
+                        CONF_EMAIL: email,
+                        CONF_PASSWORD: password,
+                        CONF_AUTH: asdict(self._auth),
+                    },
                 )
 
         return self.async_show_form(
@@ -100,9 +101,7 @@ class PropaneDepotConfigFlow(ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def async_step_reauth(
-        self, entry_data: dict[str, Any]
-    ) -> ConfigFlowResult:
+    async def async_step_reauth(self, entry_data: dict[str, Any]) -> ConfigFlowResult:
         """Handle reauthentication."""
         return await self.async_step_reauth_confirm()
 
@@ -126,11 +125,13 @@ class PropaneDepotConfigFlow(ConfigFlow, domain=DOMAIN):
         self, step_id: str, entry: ConfigEntry, user_input: dict[str, Any] | None
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
-        email = entry.data[CONF_EMAIL]
+        email = entry.data[CONF_EMAIL].strip()
         if user_input is not None:
             password = user_input[CONF_PASSWORD]
+            if self._auth is None:
+                self._auth = AuthState(**entry.data.get(CONF_AUTH, {}))
             try:
-                await _validate_credentials(self.hass, email, password)
+                await _validate_credentials(self.hass, email, password, self._auth)
             except PropaneDepotAuthError:
                 errors["base"] = "invalid_auth"
             except PropaneDepotConnectionError:
@@ -140,7 +141,10 @@ class PropaneDepotConfigFlow(ConfigFlow, domain=DOMAIN):
             else:
                 return self.async_update_reload_and_abort(
                     entry,
-                    data_updates={CONF_PASSWORD: password},
+                    data_updates={
+                        CONF_PASSWORD: password,
+                        CONF_AUTH: asdict(self._auth),
+                    },
                     reload_even_if_entry_is_unchanged=step_id == "reauth_confirm",
                 )
 
