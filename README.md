@@ -15,7 +15,7 @@ A Home Assistant custom integration that monitors propane tank levels from Propa
 
 Copy the `custom_components/propane_depot` directory to your Home Assistant `config/custom_components/` directory.
 
-### Upgrading from the web login
+### Upgrading to 1.1.0
 
 The integration now uses the same account API as the Propane Depot mobile app.
 Update the integration and restart Home Assistant. Existing entries use their
